@@ -44,6 +44,12 @@ class StrategyParams:
     high_band: float = 0.05           # close within 5% of 52w high
     require_uptrend: bool = True      # close > 50DMA > 200DMA
 
+    # --- entry/exit: periodic momentum rebalance (strategy C, a control like Nifty200 Momentum 30)
+    rebalance_months: int = 6         # rebalance every N months
+    exit_rank: int = 60               # at a rebalance, sell holdings that fell below this rank
+    market_filter: bool = False       # hold cash while the benchmark is below its 200-day average
+    filter_check: str = "monthly"     # "daily" or "monthly" (monthly avoids whipsaw trades)
+
     # --- exits
     stop_loss: float = 0.18           # initial stop below entry price
     take_profit: float | None = None  # fixed target above entry (B1); None = no fixed target
@@ -92,6 +98,15 @@ def preset(name: str) -> StrategyParams:
         return StrategyParams(name="B2", kind="high", stop_loss=0.10, take_profit=None,
                               trail_pct=0.12, trail_activate="gain", trail_activate_gain=0.05,
                               max_hold_days=None)
+    if name == "C":   # momentum, rebalanced quarterly
+        return StrategyParams(name="C", kind="momentum", max_positions=10, stop_loss=1.0,
+                              take_profit=None, trail_activate="none", max_hold_days=None,
+                              rebalance_months=3, exit_rank=30, min_turnover_cr=10.0)
+    if name == "CF":  # momentum + market filter (cash when Nifty is below its 200-day average)
+        return StrategyParams(name="CF", kind="momentum", max_positions=10, stop_loss=1.0,
+                              take_profit=None, trail_activate="none", max_hold_days=None,
+                              rebalance_months=6, exit_rank=30, min_turnover_cr=10.0,
+                              market_filter=True, filter_check="monthly")
     raise ValueError(name)
 
 
@@ -108,6 +123,51 @@ class Panel:
     volume: pd.DataFrame
     market: pd.Series                 # benchmark close, aligned to dates
     ind: dict = field(default_factory=dict)
+
+
+def clean_panel(p: Panel, min_coverage: float = 0.5, spike: float = 0.40,
+                break_jump: float = 0.50) -> dict:
+    """Fix the common problems in free (Yahoo) Indian price data, in place.
+    1. Drop stray dates where only a few stocks traded (special sessions / bad rows).
+    2. Remove one-off bad prints: a close more than `spike` away from the median of the
+       surrounding 11 days is set to missing.
+    3. Unadjusted splits / bonuses / relistings: if a one-day move beyond `break_jump` sticks
+       (it isn't reversed), history before the jump is discarded so it can't create fake
+       52-week highs or lows.
+    4. Clip impossible intraday highs/lows (outside 0.8x-1.25x of the open/close body).
+    Returns a small report."""
+    rep = {}
+    n = p.close.notna().sum(axis=1)
+    keep = n >= n.rolling(21, min_periods=1, center=True).median() * min_coverage
+    rep["dates_dropped"] = int((~keep).sum())
+    for f in ("open", "high", "low", "close", "volume"):
+        setattr(p, f, getattr(p, f).loc[keep].astype("float64"))
+    p.market = p.market.reindex(p.close.index).ffill()
+
+    c = p.close
+    med = c.rolling(11, center=True, min_periods=5).median()
+    bad = (c / med - 1).abs() > spike
+    rep["bad_prints_removed"] = int(bad.sum().sum())
+    for f in ("open", "high", "low", "close"):
+        getattr(p, f)[bad] = np.nan
+
+    c = p.close
+    r = c / c.ffill().shift(1) - 1
+    jumps = r.abs() > break_jump
+    rep["series_breaks"] = int(jumps.sum().sum())
+    for sym in jumps.columns[jumps.any()]:
+        last_break = jumps.index[jumps[sym]].max()
+        for f in ("open", "high", "low", "close", "volume"):
+            getattr(p, f).loc[:last_break - pd.Timedelta(days=1), sym] = np.nan
+
+    body_hi = np.maximum(p.open, p.close)
+    body_lo = np.minimum(p.open, p.close)
+    p.high = p.high.clip(upper=body_hi * 1.25).where(p.high.notna(), body_hi)
+    p.low = p.low.clip(lower=body_lo * 0.80).where(p.low.notna(), body_lo)
+    p.high = np.maximum(p.high, body_hi)
+    p.low = np.minimum(p.low, body_lo)
+    p.ind = {}
+    return rep
 
 
 def compute_indicators(p: Panel) -> Panel:
@@ -137,6 +197,8 @@ def candidate_scores(p: Panel, sp: StrategyParams) -> pd.DataFrame:
     """Vectorised: DataFrame of ranking scores (higher = better); NaN where the stock doesn't qualify."""
     I = p.ind
     c, hi, lo = p.close, I["hi52"], I["lo52"]
+    mkt = p.market.reindex(c.index).ffill()
+    mkt_up = mkt > mkt.rolling(200, min_periods=150).mean()
     ok = c.notna() & hi.notna() & lo.notna()
     ok &= I["turnover_cr"] >= sp.min_turnover_cr
     if sp.kind == "low":
@@ -150,6 +212,14 @@ def candidate_scores(p: Panel, sp: StrategyParams) -> pd.DataFrame:
         # closest to the 52w low among stocks that are turning up,
         # tie-broken by smaller underperformance vs the market
         score = -(c / lo - 1) + 0.25 * rel.fillna(-1)
+    elif sp.kind == "momentum":
+        # volatility-adjusted 6m and 12m return, like NSE's momentum indices
+        vol = c.pct_change(fill_method=None).rolling(252, min_periods=200).std() * np.sqrt(252)
+        r12 = c / c.shift(252) - 1
+        score = 0.5 * (I["ret126"] / vol) + 0.5 * (r12 / vol)
+        if sp.market_filter:
+            ok = ok.mul(mkt_up, axis=0)
+        return score.where(ok.fillna(False).astype(bool) & score.notna())
     else:
         ok &= (c / hi - 1) >= -sp.high_band
         if sp.require_uptrend:
@@ -245,6 +315,7 @@ def run_backtest(p: Panel, sp: StrategyParams, capital: float = 700_000.0,
     i1 = len(dates) if end is None else dates.searchsorted(pd.Timestamp(end), side="right")
 
     O, H, L, C = (p.open.values, p.high.values, p.low.values, p.close.values)
+    CF = p.close.ffill().values          # last known close, for valuing holdings
     hi52 = p.ind["hi52"].values
     sym_idx = {s: k for k, s in enumerate(p.close.columns)}
 
@@ -255,6 +326,11 @@ def run_backtest(p: Panel, sp: StrategyParams, capital: float = 700_000.0,
     equity_rows = []
     tax = TaxBook(sp)
     scores = candidate_scores(p, sp)
+    pending_exit = set()
+    last_rebal = None
+    _m = p.market.reindex(dates).ffill()
+    mkt_up_arr = (_m > _m.rolling(200, min_periods=150).mean()).values
+    filt_state = True
     cur_fy = fy_of(dates[i0])
     taxes_paid = 0.0
 
@@ -270,7 +346,7 @@ def run_backtest(p: Panel, sp: StrategyParams, capital: float = 700_000.0,
 
         # ---- fill pending entries at today's open
         if pending:
-            equity_now = cash + sum(pos["qty"] * C[i - 1, sym_idx[s]] for s, pos in positions.items())
+            equity_now = cash + sum(pos["qty"] * CF[i - 1, sym_idx[s]] for s, pos in positions.items())
             slot = equity_now * (1 - sp.cash_reserve_pct) / sp.max_positions
             for s in pending:
                 if s in positions or len(positions) >= sp.max_positions:
@@ -303,13 +379,18 @@ def run_backtest(p: Panel, sp: StrategyParams, capital: float = 700_000.0,
             if not np.isfinite(c):
                 continue
             exit_px, reason = None, None
+            if s in pending_exit and np.isfinite(o):
+                exit_px, reason = o, "rebalance"
+                pending_exit.discard(s)
 
             # entry day: entry was at open; still allow intraday stop/target
             stop = pos["stop"]
             if pos["trail_on"]:
                 stop = max(stop, pos["peak"] * (1 - sp.trail_pct))
 
-            if l <= stop:
+            if exit_px is not None:
+                pass
+            elif l <= stop:
                 exit_px = min(o, stop); reason = "trail" if pos["trail_on"] and stop > pos["stop"] else "stop"
             elif pos["target"] is not None and h >= pos["target"]:
                 exit_px = max(o, pos["target"]); reason = "target"
@@ -342,11 +423,33 @@ def run_backtest(p: Panel, sp: StrategyParams, capital: float = 700_000.0,
                 del positions[s]
 
         # ---- mark to market
-        mv = sum(pos["qty"] * C[i, sym_idx[s]] for s, pos in positions.items()
-                 if np.isfinite(C[i, sym_idx[s]]))
+        mv = sum(pos["qty"] * CF[i, sym_idx[s]] for s, pos in positions.items())
         equity_rows.append((d, cash + mv, cash, len(positions)))
 
         # ---- new signals for tomorrow
+        if sp.kind == "momentum":
+            if sp.market_filter and i + 1 < i1:
+                month_end = i + 1 < len(dates) and dates[i + 1].month != d.month
+                if sp.filter_check == "monthly" and not month_end:
+                    up = filt_state
+                else:
+                    up = filt_state = bool(mkt_up_arr[i])
+                if not up and positions:
+                    pending_exit = set(positions); pending = []
+                    last_rebal = None          # rebuild the portfolio as soon as the market recovers
+                    continue
+                if not up:
+                    continue
+            if i + 1 < i1 and (last_rebal is None or
+                               (d.year * 12 + d.month) - (last_rebal.year * 12 + last_rebal.month) >= sp.rebalance_months):
+                last_rebal = d
+                ranked = entry_candidates(p, sp, i, scores)
+                rank = {sym: r + 1 for r, sym in enumerate(ranked.index)}
+                pending_exit = {s for s in positions if rank.get(s, 10**9) > sp.exit_rank}
+                free = sp.max_positions - len(positions) + len(pending_exit)
+                keep = set(positions) - pending_exit
+                pending = [x for x in ranked.index if x not in keep][:free]
+            continue
         free = sp.max_positions - len(positions)
         if free > 0 and i + 1 < i1:
             cands = entry_candidates(p, sp, i, scores)
@@ -358,12 +461,12 @@ def run_backtest(p: Panel, sp: StrategyParams, capital: float = 700_000.0,
     # ---- final: tax if everything were sold on the last day (after-tax liquidation value)
     last = dates[i1 - 1]
     for s, pos in positions.items():
-        c = C[i1 - 1, sym_idx[s]]
+        c = CF[i1 - 1, sym_idx[s]]
         val = pos["qty"] * c * (1 - sp.slippage_pct)
         gain = val - trade_cost(val, pos["qty"], c, "sell", sp) - pos["cost_basis"]
         tax.record(gain, (last - pos["entry_date"]).days > 365)
     final_tax = tax.close_year(cur_fy, final=True)
-    liquidation_cost = sum(trade_cost(pos["qty"] * C[i1 - 1, sym_idx[s]], pos["qty"], C[i1 - 1, sym_idx[s]], "sell", sp)
+    liquidation_cost = sum(trade_cost(pos["qty"] * CF[i1 - 1, sym_idx[s]], pos["qty"], CF[i1 - 1, sym_idx[s]], "sell", sp)
                            for s, pos in positions.items())
     after_tax_final = eq["equity"].iloc[-1] - final_tax - liquidation_cost
 

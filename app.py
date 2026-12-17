@@ -18,11 +18,14 @@ import engine as E
 st.set_page_config(page_title="NSE 52-Week Strategy Lab", layout="wide")
 
 # Fixed colour per strategy (never re-assigned by rank)
-COLORS = {"A": "#257de0", "B1": "#f47230", "B2": "#00b894", "Benchmark": "#8a8a8a"}
+COLORS = {"A": "#257de0", "B1": "#f47230", "B2": "#00b894", "C": "#6a4ce2", "CF": "#ee7fac",
+          "Benchmark": "#8a8a8a"}
 LABELS = {
     "A": "A · Buy near 52w low (health + rebound), trail near 52w high",
     "B1": "B1 · Buy near 52w high, −5% stop / +5% target",
     "B2": "B2 · Buy near 52w high, −10% stop, trailing GTT after +5%",
+    "C": "C · Momentum: top 10 by risk-adjusted 6m+12m return, rebalance quarterly",
+    "CF": "CF · Momentum + market filter: cash when Nifty < 200-day avg, rebalance half-yearly",
 }
 
 # ---------------------------------------------------------------- data
@@ -46,6 +49,7 @@ def get_panel(source: str, include_500: bool, start: str, bench: str, _refresh_t
     idx = wide["close"].index
     p = E.Panel(open=wide["open"], high=wide["high"], low=wide["low"], close=wide["close"],
                 volume=wide["volume"], market=mkt.reindex(idx).ffill())
+    st.session_state["clean_report"] = E.clean_panel(p)
     return E.compute_indicators(p), uni
 
 
@@ -72,6 +76,10 @@ except Exception as e:
     st.error(f"Couldn't load data: {e}")
     st.stop()
 
+if "clean_report" in st.session_state and not source.startswith("Demo"):
+    r_ = st.session_state["clean_report"]
+    st.sidebar.caption(f"Data cleaning: {r_['bad_prints_removed']} bad prices removed, "
+                       f"{r_['series_breaks']} unadjusted splits/relistings cut, {r_['dates_dropped']} stray dates dropped.")
 if source.startswith("Demo"):
     st.warning("DEMO MODE - simulated prices. Use this only to check the app works; the numbers say nothing about real stocks.")
 
@@ -86,10 +94,17 @@ def param_editor(name: str) -> E.StrategyParams:
             sp.max_fall_from_high = st.slider("Skip if fallen more than X from 52w high", 0.2, 0.9, sp.max_fall_from_high, 0.05, key=f"{name}mf")
             sp.max_underperf_vs_mkt = st.slider("Skip if 6m return trails market by more than", 0.05, 0.8, sp.max_underperf_vs_mkt, 0.05, key=f"{name}up")
             sp.require_rebound = st.checkbox("Require rebound (close > 20DMA, no new low in 10 days)", sp.require_rebound, key=f"{name}rb")
+        elif sp.kind == "momentum":
+            sp.rebalance_months = st.selectbox("Rebalance every (months)", [1, 3, 6, 12],
+                                               [1, 3, 6, 12].index(sp.rebalance_months), key=f"{name}rm")
+            sp.exit_rank = st.number_input("At rebalance, sell if rank falls below", 5, 200, sp.exit_rank, key=f"{name}er")
+            sp.market_filter = st.checkbox("Market filter (cash when benchmark < 200-day average)",
+                                           sp.market_filter, key=f"{name}mfl")
         else:
             sp.high_band = st.slider("Entry: within X of 52w high", 0.01, 0.15, sp.high_band, 0.01, key=f"{name}hb")
             sp.require_uptrend = st.checkbox("Require uptrend (close > 50DMA > 200DMA)", sp.require_uptrend, key=f"{name}ut")
-        sp.stop_loss = st.slider("Stop-loss below entry", 0.02, 0.40, sp.stop_loss, 0.01, key=f"{name}sl")
+        if sp.kind != "momentum":
+            sp.stop_loss = st.slider("Stop-loss below entry", 0.02, 0.40, sp.stop_loss, 0.01, key=f"{name}sl")
         if sp.take_profit is not None:
             sp.take_profit = st.slider("Fixed profit target", 0.02, 0.50, sp.take_profit, 0.01, key=f"{name}tp")
         if sp.trail_activate != "none":
@@ -100,7 +115,7 @@ def param_editor(name: str) -> E.StrategyParams:
 
 
 st.sidebar.markdown("---")
-picked = st.sidebar.multiselect("Strategies to compare", ["A", "B1", "B2"], ["A", "B1", "B2"])
+picked = st.sidebar.multiselect("Strategies to compare", ["A", "B1", "B2", "C", "CF"], ["A", "B2", "C", "CF"])
 params = {n: param_editor(n) for n in picked}
 
 with st.sidebar.expander("Costs (your HDFC Securities plan)"):
@@ -339,6 +354,10 @@ with tab_help:
 * **B1** - within 5% of the 52-week high and in an uptrend (close > 50DMA > 200DMA), ranked by 6-month return.
   Exit: −5% stop or +5% target (OCO GTT).
 * **B2** - same entry as B1. Exit: −10% stop; once up 5%, a 12% trailing stop takes over.
+* **C** - control strategy, similar to NSE's momentum indices: every 3 months rank stocks by 6- and 12-month
+  return divided by volatility, hold the top 10, sell any holding that drops below rank 30. No stop-losses.
+* **CF** - C plus a market filter: checked at each month end; if the benchmark is below its 200-day average,
+  sell everything and hold cash until it recovers. Rebalanced every 6 months.
 
 **Mechanics** - signals at the close, buy at the next open; equal-weight slots with ~7% kept in cash (for tax);
 stops and targets are checked against each day's high/low, with gaps filled at the open; if a stop and target are
@@ -347,6 +366,10 @@ hit on the same day the stop is assumed first. Costs: 0.3% brokerage (min ₹25;
 **Tax** - per Indian financial year: STCG 20%, LTCG 12.5% above ₹1.25 lakh, +4% cess, with loss set-off and
 carry-forward; tax is paid from the portfolio at each year end, and the after-tax final value assumes everything is
 sold on the last day. US tax on the same gains (and the DTAA credit) isn't modelled.
+
+**Data cleaning** - before any backtest: stray dates with few prices are dropped, one-off bad prints are removed,
+and where a price jumps over 50% in a day and stays there (unadjusted split/bonus/relisting) the earlier history is
+discarded. Holdings are valued at their last known price on days a stock has no price.
 
 **Known biases** - today's index members are used for the whole history, so stocks that crashed and were dropped
 from the index are missing (makes buy-the-low strategies look better than reality). Fundamentals aren't available
