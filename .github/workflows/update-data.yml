@@ -1,0 +1,29 @@
+name: Update NSE data
+
+on:
+  schedule:
+    - cron: "17 12 * * 1-5"   # 12:17 UTC = 5:47 PM IST, after NSE close, Mon-Fri
+  workflow_dispatch: {}       # lets you run it by hand from the Actions tab
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python update_data.py
+      - name: Publish data as release "data-latest"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view data-latest >/dev/null 2>&1 || \
+            gh release create data-latest --title "Latest NSE data" --notes "Refreshed daily by GitHub Actions"
+          gh release upload data-latest data/prices.parquet data/nifty_200.csv data/nifty_500.csv \
+            data/bench_nifty_50.parquet data/bench_nifty_500.parquet --clobber

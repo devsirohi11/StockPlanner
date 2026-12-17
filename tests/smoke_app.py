@@ -1,0 +1,11 @@
+from streamlit.testing.v1 import AppTest
+at = AppTest.from_file("../app.py", default_timeout=240)
+at.run()
+at.sidebar.radio[0].set_value("Demo (simulated prices)").run()
+print("errors after demo:", [e.value for e in at.exception], [e.value for e in at.error])
+at.button[0].click().run()
+print("exceptions:", [e.value for e in at.exception])
+print("errors:", [e.value for e in at.error])
+print("metrics:", [(m.label, m.value) for m in at.metric])
+print("dataframes:", len(at.dataframe))
+print([m.value[:60] for m in at.markdown if "PASS" in m.value or "FAIL" in m.value])
